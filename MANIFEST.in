@@ -1,0 +1,5 @@
+include LICENSE NOTICE README.md SECURITY.md pyproject.toml
+recursive-include src *.py py.typed
+recursive-include tests *.py
+recursive-include examples *.py
+recursive-include .github *.yml

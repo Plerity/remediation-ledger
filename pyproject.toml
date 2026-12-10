@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "remediation-ledger"
+version = "0.1.0"
+description = "A fingerprint-keyed remediation ledger and a deterministic policy for automated fix loops: act once per new failure, cap attempts, escalate to a human, trip a breaker on a burst of new failures, resolve only after consecutive green runs."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Plerity, Inc." }]
+requires-python = ">=3.10"
+keywords = ["remediation", "self-healing", "deduplication", "circuit-breaker", "alerting", "llm-agent-safety"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Typing :: Typed",
+    "Topic :: System :: Monitoring",
+    "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.urls]
+Homepage = "https://github.com/plerity/remediation-ledger"
+Issues = "https://github.com/plerity/remediation-ledger/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+remediation_ledger = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
