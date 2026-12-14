@@ -58,8 +58,12 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import tempfile
+import threading
 from typing import Any, Final
+
+from ._filemode import open_like
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +85,7 @@ __all__ = [
     "TemporaryPathError",
     "check_observation",
     "coerce_session_id",
+    "count_detail_containers",
 ]
 
 STATUS_DETECTED: Final[str] = "detected"
@@ -139,6 +144,9 @@ MAX_SESSION_ID_LENGTH: Final[int] = 500  # characters kept of a session id
 # 640 digits to or from text (PYTHONINTMAXSTRDIGITS, -X int_max_str_digits), and a
 # ledger written by one interpreter must be readable by another.
 MAX_INT_BITS: Final[int] = 2000
+# A file that nests deeper than this was not written by this library (its deepest ledger is about 66 levels, and
+# ``detail`` is capped at 64), so a decode that hit the recursion limit on it is not retried on a new thread.
+_RETRY_MAX_DEPTH: Final[int] = 100
 
 
 # ---------------------------------------------------------------------------
@@ -253,13 +261,40 @@ def check_observation(
         clean_detail = json.loads(json.dumps(detail, **_JSON_KWARGS))
         _check_detail_shape(clean_detail)  # the plain copy is what is stored, so it is what must pass
     except Exception as exc:  # a hostile dict subclass can raise anything
-        reason = str(exc) if isinstance(exc, _DetailShapeError) else type(exc).__name__
-        raise TypeError(f"{what}: detail must be JSON-serialisable ({reason})") from exc
+        raise TypeError(f"{what}: detail must be JSON-serialisable ({_detail_problem(exc)})") from exc
     return fingerprint, kind, surface, clean_owner, exact_count, clean_detail
 
 
 class _DetailShapeError(ValueError):
     """``detail`` is nested too deeply (or is circular) or holds too many containers."""
+
+
+def _detail_problem(exc: Exception) -> str:
+    """A short reason a ``detail`` was refused, safe to show: fixed phrases, never the exception's own text.
+
+    The exception text of a hostile dict subclass can say anything, and the encoder's own text can
+    quote a value, so only the exception *type* and a few fixed phrases chosen by what the standard
+    encoder is known to say are used. An unrecognised problem is reported by its exception type.
+    """
+    if isinstance(exc, _DetailShapeError):
+        return str(exc)
+    try:
+        text = str(exc)
+    except Exception:  # a hostile exception whose __str__ raises must not change what Signal() raises
+        return type(exc).__name__
+    if isinstance(exc, TypeError):
+        if "'<' not supported" in text or "'>' not supported" in text:
+            return "keys of different types cannot be sorted; use only str keys"
+        if text.startswith("keys must be"):
+            return "a key that is not a str, int, float, bool or None"
+        if "is not JSON serializable" in text:
+            return "a value of a type JSON cannot hold"
+    elif isinstance(exc, ValueError):
+        if text.startswith("Circular reference"):
+            return "a circular reference"
+        if text.startswith("Out of range float"):
+            return "NaN or Infinity"
+    return type(exc).__name__
 
 
 def _check_detail_shape(detail: object) -> None:
@@ -300,6 +335,29 @@ def _check_detail_shape(detail: object) -> None:
 def _check_int_size(value: object) -> None:
     if isinstance(value, int) and value.bit_length() > MAX_INT_BITS:
         raise _DetailShapeError(f"an integer of more than about {MAX_INT_BITS * 3 // 10} digits")
+
+
+def count_detail_containers(value: object) -> int:
+    """Number of dicts and lists in ``value`` (itself included), counted without recursion.
+
+    The same count :func:`check_observation` caps at 100,000: ``0`` for a number or a string.
+    Counting stops one past the cap, so a circular structure ends there instead of running forever.
+    """
+    stack = [value]
+    count = 0
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            children: Any = node.values()
+        elif isinstance(node, (list, tuple)):
+            children = node
+        else:
+            continue
+        count += 1
+        if count > MAX_DETAIL_CONTAINERS:
+            break
+        stack.extend(child for child in children if isinstance(child, (dict, list, tuple)))
+    return count
 
 
 # ---------------------------------------------------------------------------
@@ -483,7 +541,7 @@ class RemediationLedger:
             self._entries = {}
             return
         try:
-            raw = json.loads(data.decode("utf-8"))
+            raw = _loads_with_stack_retry(data.decode("utf-8"))
             if not isinstance(raw, dict):
                 raise ValueError(f"ledger root is {type(raw).__name__}, expected an object")
             entries = {fp: _entry_from_dict(fp, row) for fp, row in raw.items()}
@@ -518,7 +576,7 @@ class RemediationLedger:
             )
             return None
         logger.warning(
-            "remediation ledger %s is corrupt or unreadable (%s); quarantined to %s and starting empty - "
+            "remediation ledger %s has content that cannot be parsed (%s); quarantined to %s and starting empty - "
             "attempt counts and escalated/muted flags in the old file are NOT in effect",
             self.path,
             type(exc).__name__,
@@ -532,7 +590,10 @@ class RemediationLedger:
         The JSON is built first, written to a ``.tmp`` sibling, flushed to disk
         and then moved over the ledger with ``os.replace``, so a crash leaves
         either the old file or the new one, never half of each. If anything
-        fails, the old file is untouched and the ``.tmp`` file is removed.
+        fails, the old file is untouched and the ``.tmp`` file is removed. The new
+        file has the permission bits of the file it replaces (a ``chmod 600`` on
+        the ledger survives); a ledger that did not exist yet gets the process's
+        default permissions.
 
         Before anything is written, every row is checked against the rules the
         loader applies. A ledger this version could not read back is never
@@ -567,7 +628,7 @@ class RemediationLedger:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = self.path.with_name(self.path.name + ".tmp")
         try:
-            with open(tmp_path, "w", encoding="utf-8") as fh:
+            with open_like(tmp_path, self.path, binary=False) as fh:  # keeps the permission bits of the old file
                 fh.write(text)
                 fh.flush()
                 os.fsync(fh.fileno())
@@ -594,6 +655,21 @@ class RemediationLedger:
         """Fingerprints of the entries that currently hold a live fix session."""
         return [fp for fp, e in self._entries.items() if e.is_active]
 
+    def oldest_active_hours(self, now: datetime | None = None) -> float | None:
+        """Hours since the oldest live fix session was started; ``None`` when there is none.
+
+        Measured from the dispatch time (``last_notified``), which is what
+        :meth:`reap_stale_active` uses. An active entry whose dispatch time cannot be
+        read is counted by :meth:`count_active` but has no age here.
+        """
+        ref = _resolve_now(now)
+        ages = []
+        for entry in self._entries.values():
+            started = _parse_iso(entry.last_notified) if entry.is_active else None
+            if started is not None:
+                ages.append((ref - started).total_seconds() / 3600.0)
+        return max(ages) if ages else None
+
     # -- transitions -------------------------------------------------------
 
     def observe(
@@ -612,7 +688,12 @@ class RemediationLedger:
         A new fingerprint lands in ``detected``. An existing one gets its
         ``last_seen`` refreshed, ``count`` added to ``occurrences`` and its
         green-run streak reset (it fired, so it is not green). ``owner`` is
-        filled in only if the entry has none.
+        filled in only if the entry has none, and ``kind`` and ``surface`` are
+        never changed: they are those of the first sighting for the life of the
+        entry. The policy reads ``kind`` and ``surface`` from the entry, so a
+        failure whose kind or surface can change should have them in its
+        fingerprint (a change then starts a new entry), and a changed owner is
+        changed in the ledger by hand.
 
         ``detail`` **replaces** the entry's ``detail`` when the observation
         carries one (a non-empty dict); an observation with no detail leaves it
@@ -1048,6 +1129,82 @@ class RemediationLedger:
             entry.launch_failures = 0
             resolved.append(fp)
         return resolved
+
+
+def _loads_with_stack_retry(text: str) -> Any:
+    """``json.loads``, retried once on a fresh thread if the first try hits the recursion limit.
+
+    On Python 3.10 and 3.11 the C decoder shares the interpreter's frame budget, so
+    the same valid file would load or "fail" depending on how deep the caller
+    already is, and a valid ledger would be quarantined (every attempt count and
+    escalation flag lost). A new thread starts with an empty call stack, so the retry
+    has the whole budget without anything in the process being changed: the
+    interpreter's recursion limit is never touched, so no other thread is affected.
+    A ledger this library wrote nests far below that budget; a file that is still too
+    deep on a fresh stack is deep on its own, and the ``RecursionError`` is raised
+    to the caller, which treats it as bad content.
+
+    A text that nests more than 100 levels (``_RETRY_MAX_DEPTH``) is never decoded at all:
+    a linear scan finds it first and raises ``RecursionError``, which the caller treats as
+    bad content. Nothing this library wrote nests so deeply, and on a thread whose stack
+    the host made small (``threading.stack_size()``) the decoder could overflow its C
+    stack and crash the process before the file is set aside. The helper thread is a
+    daemon and is joined at once, so it lives for the length of one decode. If the thread cannot be started, the ``RuntimeError`` propagates
+    (the file is left where it is, like any other failure to read it).
+    """
+    if _nests_deeper_than(text, _RETRY_MAX_DEPTH):  # nothing this library wrote: never decoded (a small host stack could overflow)
+        raise RecursionError("ledger nests more than %d levels" % _RETRY_MAX_DEPTH)
+    try:
+        return json.loads(text)
+    except RecursionError:
+        box: dict[str, Any] = {}
+
+        def run() -> None:
+            try:
+                box["value"] = json.loads(text)
+            except BaseException as exc:  # carried back to the caller's thread
+                box["error"] = exc
+
+        worker = threading.Thread(target=run, name="remediation-ledger-decode", daemon=True)
+        worker.start()
+        worker.join()
+        if "error" in box:
+            raise box["error"]
+        return box["value"]
+
+
+_TOKEN = re.compile(r'["\[\]{}]')
+_STRING_CHUNK = re.compile(r'[^"\\]*(?:\\.[^"\\]*){0,200}')  # never fails; at most 200 escapes per match keeps its state small
+
+
+def _nests_deeper_than(text: str, limit: int) -> bool:
+    """True when ``text`` nests arrays and objects more than ``limit`` levels deep (strings are skipped).
+
+    One linear pass, run before the first decode. A string is skipped whole, so a bracket inside one is not counted;
+    an unterminated string ends the scan (such a text cannot be decoded anyway).
+    """
+    depth = 0
+    pos = 0
+    while True:
+        match = _TOKEN.search(text, pos)
+        if match is None:
+            return False
+        char = match.group()
+        pos = match.end()
+        if char == '"':
+            while True:  # skip the string a chunk at a time: one regex match over a whole string needs memory for every escape in it
+                pos = _STRING_CHUNK.match(text, pos).end()  # type: ignore[union-attr]
+                if text.startswith('"', pos):
+                    pos += 1
+                    break
+                if not text.startswith("\\", pos) or text[pos + 1 : pos + 2] in ("", "\n"):
+                    return False  # end of text, or an escape the decoder refuses: nothing it could decode is deeper
+        elif char in "[{":
+            depth += 1
+            if depth > limit:
+                return True
+        else:
+            depth -= 1
 
 
 def _encodes(row: dict[str, Any]) -> bool:

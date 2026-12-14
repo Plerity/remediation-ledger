@@ -776,7 +776,7 @@ def test_an_escalated_entry_resolves_only_on_confirmed_recovery(tmp_path: Path) 
 def test_a_confirmed_fingerprint_that_is_present_or_blind_this_run_is_not_resolved(tmp_path: Path) -> None:
     rig = _escalated_rig(tmp_path)
     eight_days = 60 * 24 * 8
-    present =rig.run([signal(kind="KeyError")], minutes=eight_days, confirmed_recovered={"fp1"})
+    present = rig.run([signal(kind="KeyError")], minutes=eight_days, confirmed_recovered={"fp1"})
     assert present.reaped_escalated == 0
     blind = rig.run([], minutes=eight_days + 60 * 24 * 8, confirmed_recovered={"fp1"}, blind_fingerprints={"fp1"})
     assert blind.reaped_escalated == 0
@@ -835,10 +835,18 @@ def test_the_cycle_log_is_bounded_by_the_retention_arguments(tmp_path: Path) -> 
 
 def test_an_unwritable_cycle_log_is_reported_but_the_ledger_is_still_saved(tmp_path: Path) -> None:
     rig = Rig(tmp_path)
-    result = rig.run([signal()], cycle_log=tmp_path / "missing_dir" / "cycles.jsonl")
+    (tmp_path / "a_file").write_text("not a directory", encoding="utf-8")
+    result = rig.run([signal()], cycle_log=tmp_path / "a_file" / "cycles.jsonl")  # the "directory" is a regular file
     assert result.cycle_logged is False
     assert result.dispatched == 1
     assert new_ledger(rig.path).get("fp1").status == STATUS_IN_FLIGHT  # type: ignore[union-attr]
+
+
+def test_a_missing_cycle_log_directory_is_created(tmp_path: Path) -> None:
+    rig = Rig(tmp_path)
+    log = tmp_path / "logs" / "nested" / "cycles.jsonl"
+    result = rig.run([signal()], cycle_log=log)
+    assert result.cycle_logged is True and log.is_file()  # as the ledger's own directory is created on save
 
 
 def test_the_ledger_is_saved_even_if_the_cycle_is_interrupted(tmp_path: Path) -> None:

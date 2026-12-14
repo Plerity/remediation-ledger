@@ -35,6 +35,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+from ._filemode import open_like
+
 __all__ = [
     "MAX_RETENTION_DAYS",
     "STATE_RECOVERY_KEY",
@@ -69,8 +71,8 @@ def check_retention(max_rows: int, max_days: float) -> None:
     """
     if isinstance(max_rows, bool) or not isinstance(max_rows, int):
         raise TypeError(f"max_rows must be an int, got {type(max_rows).__name__}")
-    if max_rows < 1:
-        raise ValueError("max_rows must be >= 1")
+    if not 1 <= max_rows <= 10**9:
+        raise ValueError("max_rows must be between 1 and 1,000,000,000")
     if isinstance(max_days, bool) or not isinstance(max_days, (int, float)):
         raise TypeError(f"max_days must be a number, got {type(max_days).__name__}")
     try:
@@ -160,7 +162,7 @@ def trim_cycles(
 
     tmp_p = cycles_p.with_name(cycles_p.name + ".tmp")
     try:
-        with tmp_p.open("wb") as fh:
+        with open_like(tmp_p, cycles_p, binary=True) as fh:  # keeps the permission bits of the log
             for row in kept:
                 fh.write(row)
         os.replace(tmp_p, cycles_p)
@@ -179,7 +181,8 @@ def append_cycle(
 ) -> bool:
     """Append one compact JSON line to the cycle log, then trim to the retention bounds.
 
-    A ``"ts"`` key (``when`` as ISO-8601) is added in front of ``record``. If the
+    A ``"ts"`` key (``when`` as ISO-8601) is added in front of ``record``. A
+    missing directory is created. If the
     file does not end with a newline (an earlier append was cut short), a
     newline is written first so the new row starts on its own line. Returns
     ``True`` if the row was appended, ``False`` (after a warning) if it was not.
@@ -193,6 +196,7 @@ def append_cycle(
     cycles_p = Path(cycles_p)
     try:
         row = (json.dumps({"ts": when.isoformat(), **record}, separators=(",", ":")) + "\n").encode("utf-8")
+        cycles_p.parent.mkdir(parents=True, exist_ok=True)  # a missing directory is created, as for the ledger
         with open(cycles_p, "a+b") as fh:
             fh.seek(0, os.SEEK_END)
             if fh.tell() > 0:
@@ -290,7 +294,8 @@ def write_state(path: Path | str | os.PathLike[str], state: dict[str, Any]) -> N
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     try:
-        tmp.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+        with open_like(tmp, path, binary=False) as fh:  # keeps the permission bits of the old file
+            fh.write(json.dumps(state, indent=2, sort_keys=True))
         os.replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)

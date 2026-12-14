@@ -65,7 +65,7 @@ def test_depth_counts_through_lists_and_tuples() -> None:
 
 
 def test_ten_thousand_observations_never_make_a_save_fail(tmp_path: Path) -> None:
-    # The reader's realistic shape: one new key per observation (a request id) holding a dict of 10 containers.
+    # A realistic shape: one new key per observation (a request id) holding a dict of 10 containers.
     led = new_ledger(tmp_path / "ledger.json")
     for i in range(10_001):
         observe(led, detail={f"request-{i}": {f"c{j}": {} for j in range(10)}}, now=NOW + timedelta(seconds=i))
@@ -79,9 +79,21 @@ def test_ten_thousand_observations_never_make_a_save_fail(tmp_path: Path) -> Non
     assert entry.occurrences == 3 * 10_001
 
 
-def test_detail_that_is_large_on_every_cycle_never_halts_remediation(tmp_path: Path) -> None:
+# The caps are shrunk for the three tests below that build details of about half the cap: at the real
+# 100,000 they took tens of seconds on a loaded machine. The cap itself is pinned at its real value above,
+# and the merge is compared at the real cap in test_merge_equivalence.py.
+SMALL_CAP = 2_000
+HALF = SMALL_CAP // 2 + 10  # each detail fits alone; two of them together would break the cap
+
+
+@pytest.fixture
+def small_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ledger_module, "MAX_DETAIL_CONTAINERS", SMALL_CAP)
+
+
+def test_detail_that_is_large_on_every_cycle_never_halts_remediation(tmp_path: Path, small_cap: None) -> None:
     rig = Rig(tmp_path)
-    half = 50_010  # each is fine on its own; their union would break the 100,000 cap
+    half = HALF
     rig.run([signal(detail=wide(half, "a"))], minutes=0)
     second = rig.run([signal(detail=wide(half, "b"))], minutes=20)
     third = rig.run([signal("other", kind="KeyError")], minutes=40)
@@ -104,9 +116,11 @@ def test_duplicate_signals_whose_counts_sum_past_the_cap_saturate_instead_of_rai
     assert rig.entry().occurrences == MAX_COUNT
 
 
-def test_duplicate_signals_whose_details_would_break_a_cap_keep_the_first_and_count_the_rest(tmp_path: Path) -> None:
+def test_duplicate_signals_whose_details_would_break_a_cap_keep_the_first_and_count_the_rest(
+    tmp_path: Path, small_cap: None
+) -> None:
     rig = Rig(tmp_path)
-    result = rig.run([signal(detail=wide(50_010, "a")), signal(detail=wide(50_010, "b")), signal(detail={"c": 1})])
+    result = rig.run([signal(detail=wide(HALF, "a")), signal(detail=wide(HALF, "b")), signal(detail={"c": 1})])
     assert result.observed == 1 and result.dispatched == 1 and not result.save_failed
     assert result.detail_dropped == 1  # the second signal's detail only; the third merged into the first
     assert rig.rows()[0]["detail_dropped"] == 1
@@ -114,10 +128,10 @@ def test_duplicate_signals_whose_details_would_break_a_cap_keep_the_first_and_co
     assert "a0" in detail and "b0" not in detail and detail["c"] == 1
 
 
-def test_duplicate_signals_over_a_cap_do_not_raise_on_any_later_tick(tmp_path: Path) -> None:
+def test_duplicate_signals_over_a_cap_do_not_raise_on_any_later_tick(tmp_path: Path, small_cap: None) -> None:
     rig = Rig(tmp_path)
     for tick in range(4):
-        rig.run([signal(count=MAX_COUNT, detail=wide(50_010, "a")), signal(count=MAX_COUNT, detail=wide(50_010, "b"))], minutes=15 * tick)
+        rig.run([signal(count=MAX_COUNT, detail=wide(HALF, "a")), signal(count=MAX_COUNT, detail=wide(HALF, "b"))], minutes=15 * tick)
     assert rig.entry().occurrences == 4 * MAX_COUNT  # per-cycle counts saturate; the running total just adds up
 
 
@@ -179,7 +193,7 @@ def test_a_dispatcher_that_scribbles_and_succeeds_changes_nothing_either(tmp_pat
 def test_a_cycle_log_that_is_the_ledger_or_a_sibling_is_refused_at_first_use(tmp_path: Path, suffix: str) -> None:
     ledger_path = tmp_path / "ledger.json"
     dispatcher = FakeDispatcher()
-    for tick in range(3):  # a fresh process per tick, as in the reader's repro
+    for tick in range(3):  # a fresh process per tick, as when a job restarts the process on every tick
         with pytest.raises(ValueError, match="cycle_log"):
             run_cycle(
                 signals=[signal()], ledger=new_ledger(ledger_path), cycle_log=Path(str(ledger_path) + suffix),

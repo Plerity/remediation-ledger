@@ -61,11 +61,14 @@ from collections.abc import Collection, Iterable, Sequence
 import copy
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+import errno
+import inspect
 import logging
 import os
 from pathlib import Path
 from typing import Any
 
+from . import ledger as _ledger
 from .cycle_log import append_cycle, check_retention, read_cycles
 from .ledger import (
     MAX_COUNT,
@@ -155,15 +158,21 @@ class Signal:
         ValueError: ``fingerprint`` is empty or ``count`` is out of range.
 
     If the same fingerprint appears more than once in one read, the signals are
-    merged: counts add (saturating at 10**15), the first non-blank owner wins, the
-    lowest priority wins, details merge (a later signal's keys win) and the
-    ``kind`` and ``surface`` of the first signal are kept. If the merged detail
-    would break a cap, the first signal's detail is kept and the later signal's
-    detail is dropped (counted in ``CycleResult.detail_dropped``); the merge never
-    raises.
+    merged in the order they were given, one after the other: counts add
+    (saturating at 10**15), the first non-blank owner wins, the lowest priority
+    wins, details merge by key (a later signal's keys win) and the ``kind`` and
+    ``surface`` of the first signal are kept. If adding a signal's detail would
+    leave the merged detail with more than 100,000 dicts and lists, that signal's
+    detail alone is dropped (the detail merged so far is kept, and the signals after
+    it are still merged in) and counted in ``CycleResult.detail_dropped``. The merge
+    never raises for it.
 
     ``detail`` is the signal's own copy. Changing it after construction is not
     supported; ``run_cycle`` then raises ``TypeError`` for the invalid value.
+
+    A ``Signal`` is hashable (the hash leaves ``detail`` out, which is allowed:
+    equal signals still hash equally) and compares equal when every field,
+    ``detail`` included, is equal.
     """
 
     fingerprint: str
@@ -172,7 +181,7 @@ class Signal:
     count: int = 1
     owner: str | None = None
     priority: int = 0
-    detail: dict[str, Any] = field(default_factory=dict)
+    detail: dict[str, Any] = field(default_factory=dict, hash=False)
 
     def __post_init__(self) -> None:
         fingerprint, kind, surface, owner, count, detail = check_observation(
@@ -253,6 +262,9 @@ class CycleResult:
     read_error: str = ""
     cycle_logged: bool = True
     outcomes: list[Outcome] = field(default_factory=list)
+    # Added in 0.1.1, at the end so that a 0.1.0 positional construction keeps its meaning:
+    active: int = 0  # entries holding a live fix session at the end of the cycle (what max_inflight counts)
+    oldest_active_hours: float | None = None  # age of the oldest of them since its dispatch; None when there is none
 
 
 # ---------------------------------------------------------------------------
@@ -270,10 +282,57 @@ def _safe_notify(notifier: Notifier | None, title: str, summary: str, severity: 
     if notifier is None:
         return True, ""
     try:
-        return bool(notifier.notify(title, summary, severity)), ""
+        delivered = notifier.notify(title, summary, severity)
+        _refuse_awaitable(delivered, "notify")
+        return bool(delivered), ""
     except Exception as exc:
         logger.warning("notifier raised %s; treated as not delivered", type(exc).__name__, exc_info=True)
         return False, type(exc).__name__
+
+
+def _refuse_awaitable(value: object, method: str) -> None:
+    """Treat an awaitable result as a failed call: close it and raise ``TypeError``.
+
+    An ``async def`` method returns a coroutine that is truthy and not ``None``, so
+    without this check it would read as "delivered", "started" or "recorded" while
+    nothing ran (an async escalator would mute the failure and never tell anyone).
+    A ``Task`` or ``Future`` has no ``close()``: one that was already scheduled
+    keeps running, but the cycle still records a failed call, because it cannot
+    know the work finished.
+    """
+    if inspect.isawaitable(value):
+        close = getattr(value, "close", None)
+        if callable(close):
+            close()  # so Python does not also warn that it was never awaited
+        raise TypeError(f"{method}() returned an awaitable; it must be a plain (synchronous) function")
+
+
+def _check_sync_methods(dispatcher: object, notifier: object, escalator: object) -> None:
+    """Refuse an ``async def`` dispatcher, notifier or escalator before the cycle starts."""
+    for name, obj, method in (
+        ("dispatcher", dispatcher, "dispatch"),
+        ("notifier", notifier, "notify"),
+        ("escalator", escalator, "escalate"),
+    ):
+        func = getattr(obj, method, None) if obj is not None else None
+        if func is not None and (inspect.iscoroutinefunction(func) or inspect.isasyncgenfunction(func)):
+            raise TypeError(
+                f"{name}.{method} is an async function; run_cycle calls it synchronously, so it must be a plain "
+                "function (start the work and return the id, or run your own event loop inside it)"
+            )
+
+
+def _note_active(ledger: RemediationLedger, result: CycleResult, when: datetime) -> None:
+    """Record how many fix sessions are live and how old the oldest is, so a stuck slot shows.
+
+    Never raises: this only reads the ledger, and runs where an exception would mask another.
+    """
+    try:
+        result.active = ledger.count_active()
+        age = ledger.oldest_active_hours(when)
+        result.oldest_active_hours = None if age is None else round(age, 2)
+    except Exception:  # pragma: no cover - reading what is in memory does not fail
+        logger.warning("could not summarise the active entries", exc_info=True)
 
 
 def _checkpoint(ledger: RemediationLedger, result: CycleResult) -> bool:
@@ -345,9 +404,9 @@ def run_cycle(
         notifier: Receives shadow-mode notices, dispatch notices and the breaker
             and save-failure alerts. Optional; without one, notices are not sent.
         escalator: Hands failures to a human. Required unless ``shadow`` is true.
-        shadow: When true (the default) the cycle detects and notifies once per
-            fingerprint but never dispatches or escalates. Turn it off to go
-            live.
+        shadow: A ``bool``. When true (the default) the cycle detects and
+            notifies once per fingerprint but never dispatches or escalates. Turn
+            it off to go live.
         blind_fingerprints: Fingerprints that could not be checked this run.
             Treated as still present (see the module docstring). A collection,
             not a bare ``str``.
@@ -375,18 +434,32 @@ def run_cycle(
     A failure to save the ledger does not raise: see "Write-ahead" in the module
     docstring and ``CycleResult.save_failed``.
 
-    Raises:
+    Raises (all of them before the ledger or the cycle log is changed):
         ValueError: ``shadow`` is false and ``dispatcher`` or ``escalator`` is
-            missing, ``now`` is naive, or the retention bounds are invalid.
-        TypeError: a collection argument is a bare ``str``, or an item of
-            ``signals`` is not a :class:`Signal`.
+            missing, ``now`` is naive, the retention bounds are invalid, or
+            ``cycle_log`` is the ledger file, one of its sibling files or a hard
+            link to it (or is a symlink loop).
+        TypeError: ``shadow`` is not a ``bool``, a collection argument is a bare
+            ``str``, an item of ``blocking_sources`` is not a ``str``, an item of
+            ``signals`` is not a :class:`Signal`, or the ``dispatch``, ``notify``
+            or ``escalate`` method is an ``async def`` (checked in shadow mode and
+            for a failed read too, so the mistake shows before you go live; an
+            awaitable returned anyway counts as a failed call).
+
+    A relative ``cycle_log`` is read against the current directory at each call
+    (the ledger path is fixed when the ledger is built), so pass an absolute path
+    if the process can change directory.
     """
     cfg = config or PolicyConfig()
     when = now if now is not None else datetime.now(_UTC)
     if when.tzinfo is None or when.utcoffset() is None:
         raise ValueError("`now` must be timezone-aware")
+    if not isinstance(shadow, bool):
+        # a string such as "false" is truthy: it would read as shadow mode, the opposite of what was meant
+        raise TypeError(f"shadow must be a bool, got {type(shadow).__name__}")
     if not shadow and (dispatcher is None or escalator is None):
         raise ValueError("live mode (shadow=False) needs both a dispatcher and an escalator")
+    _check_sync_methods(dispatcher, notifier, escalator)
     check_retention(max_cycle_rows, max_cycle_days)
     for name, value in (
         ("blind_fingerprints", blind_fingerprints),
@@ -395,6 +468,10 @@ def run_cycle(
     ):
         if isinstance(value, str):
             raise TypeError(f"{name} must be a collection of str, not a single str (got {value!r})")
+    blocking_sources = tuple(blocking_sources)  # read once; the breaker joins these names into its message
+    for source in blocking_sources:
+        if not isinstance(source, str):
+            raise TypeError(f"blocking_sources must contain only str, got {type(source).__name__}")
     if signals is not None:
         # Consumed once: a generator or other iterator would be used up by the check
         # below and then read as an empty read, which would resolve failures that are
@@ -415,6 +492,7 @@ def run_cycle(
         logger.warning("remediation cycle skipped: %s", read_error)
         result.read_failed = True
         result.read_error = read_error
+        _note_active(ledger, result, when)
         result.cycle_logged = _append(cycle_log, result, when, max_cycle_rows, max_cycle_days)
         return result
 
@@ -469,6 +547,7 @@ def run_cycle(
         # Save even if something above raised: a fix whose intent was recorded
         # must stay recorded. A failure here is reported, not raised, so it
         # cannot mask the exception that is already propagating.
+        _note_active(ledger, result, when)
         _checkpoint(ledger, result)
 
     if result.save_failed:
@@ -482,14 +561,37 @@ def run_cycle(
 # ---------------------------------------------------------------------------
 
 
+def _same_file(first: Path, second: Path) -> bool:
+    """True when both paths exist and name the same file (a hard link); False when that cannot be told."""
+    try:
+        return first.exists() and second.exists() and first.samefile(second)
+    except OSError:
+        return False
+
+
 def _refuse_ledger_as_log(cycle_log: Path, ledger: RemediationLedger) -> None:
     """Refuse a cycle log that is, or sits next to, the ledger's own files.
 
     Rows appended to the ledger file would make it unreadable, and the next
     process would move it aside and start empty (a relaunch every tick).
     """
-    resolved = cycle_log.resolve()
+    loop = f"cycle_log {cycle_log} is a symlink loop; give the cycle log a path that can be opened"
+    try:
+        resolved = cycle_log.resolve()
+    except RuntimeError as exc:  # a symlink loop, before Python 3.13
+        raise ValueError(loop) from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(loop) from exc
+        raise
+    try:
+        os.stat(cycle_log)  # resolve() alone is lenient about a loop from Python 3.13 on
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(loop) from exc
     ledger_path = ledger.path
+    if resolved != ledger_path and _same_file(resolved, ledger_path):
+        raise ValueError(f"cycle_log {cycle_log} is a hard link to the ledger file; give the cycle log its own path")
     own_files = {ledger_path, ledger_path.with_name(ledger_path.name + ".tmp")}
     in_ledger_dir = resolved.parent == ledger_path.parent
     if resolved in own_files or (in_ledger_dir and resolved.name.startswith(ledger_path.name + ".corrupt-")):
@@ -501,43 +603,74 @@ def _refuse_ledger_as_log(cycle_log: Path, ledger: RemediationLedger) -> None:
         raise ValueError(f"cycle_log {cycle_log} would use the ledger file as its temporary file")
 
 
+@dataclass
+class _Group:
+    """The running merge of the signals that share one fingerprint."""
+
+    first: Signal
+    count: int
+    owner: str | None
+    priority: int
+    detail: dict[str, Any]
+    sizes: dict[str, int] | None = None  # dicts and lists under each top-level key of ``detail``
+    total: int = 0  # dicts and lists in ``detail``, itself included (only kept once ``sizes`` is)
+
+
 def _merge_signals(signals: Iterable[Signal]) -> tuple[dict[str, Signal], int]:
     """Merge signals that share a fingerprint; return ``(merged, details_dropped)``.
 
-    The merge is re-checked against every cap and never raises: counts saturate at
-    ``MAX_COUNT``, and if the merged detail would break a cap (nesting, container
-    count, integer size) the first signal's detail is kept and the later one is
-    dropped (and counted).
+    The signals are merged one after the other, in order, as if each merge were
+    checked against every cap: counts saturate at ``MAX_COUNT``, the first non-blank
+    owner and the lowest priority win, ``kind`` and ``surface`` come from the first
+    signal, and details merge by key with later keys winning. A signal whose detail
+    would leave the merged one with more than 100,000 dicts and lists contributes no
+    detail (it is dropped and counted); its other fields are still merged and the
+    signals after it carry on from the detail merged so far.
+
+    Linear in the total size of the details. Only the container count can break in a
+    merge: depth and integer size are caps on single values, and the merged detail holds
+    only values that passed them in their own signal. So instead of validating each
+    intermediate result, the container count is kept as a running total over the top-level
+    keys (a key that is overwritten gives back its old count first), which is the number
+    the one-at-a-time merge would have checked at each step.
     """
-    merged: dict[str, Signal] = {}
+    cap = _ledger.MAX_DETAIL_CONTAINERS
+    groups: dict[str, _Group] = {}
     dropped = 0
-    for sig in signals:
-        prior = merged.get(sig.fingerprint)
-        if prior is None:
-            merged[sig.fingerprint] = Signal(
-                fingerprint=sig.fingerprint,
-                kind=sig.kind,
-                surface=sig.surface,
-                count=sig.count,
-                owner=sig.owner,
-                priority=sig.priority,
-                detail=dict(sig.detail),
-            )
+    for sig in list(signals):
+        group = groups.get(sig.fingerprint)
+        if group is None:
+            groups[sig.fingerprint] = _Group(sig, sig.count, sig.owner, sig.priority, dict(sig.detail))
             continue
-        fields: dict[str, Any] = {
-            "fingerprint": prior.fingerprint,
-            "kind": prior.kind,
-            "surface": prior.surface,
-            "count": min(prior.count + sig.count, MAX_COUNT),
-            "owner": prior.owner or sig.owner,
-            "priority": min(prior.priority, sig.priority),
-        }
-        try:
-            merged[sig.fingerprint] = Signal(**fields, detail={**prior.detail, **sig.detail})
-        except (TypeError, ValueError):
-            merged[sig.fingerprint] = Signal(**fields, detail=prior.detail)
+        group.count = min(group.count + sig.count, MAX_COUNT)
+        group.owner = group.owner or sig.owner
+        group.priority = min(group.priority, sig.priority)
+        if not sig.detail:
+            continue
+        if group.sizes is None:  # the first duplicate: measure what the first signal holds, once
+            group.sizes = {key: _ledger.count_detail_containers(value) for key, value in group.first.detail.items()}
+            group.total = 1 + sum(group.sizes.values())
+        incoming = {key: _ledger.count_detail_containers(value) for key, value in sig.detail.items()}
+        total = group.total - sum(group.sizes.get(key, 0) for key in incoming) + sum(incoming.values())
+        if total > cap:
             dropped += 1
-    return merged, dropped
+            continue
+        group.detail.update(sig.detail)
+        group.sizes.update(incoming)
+        group.total = total
+    # Rebuilt through Signal(), so what is merged is validated again exactly as a new signal is.
+    return {
+        fp: Signal(
+            fingerprint=fp,
+            kind=group.first.kind,
+            surface=group.first.surface,
+            count=group.count,
+            owner=group.owner,
+            priority=group.priority,
+            detail=group.detail,
+        )
+        for fp, group in groups.items()
+    }, dropped
 
 
 def _reconcile(
@@ -835,6 +968,7 @@ def _dispatch(
         # The dispatcher gets its OWN deep copy. ``before`` is the ledger's snapshot of the
         # state to go back to if the launch fails, and it must stay exactly as it was.
         session_id = dispatcher.dispatch(copy.deepcopy(before))
+        _refuse_awaitable(session_id, "dispatch")
     except Exception as exc:
         logger.warning("dispatcher raised %s; treated as a failed launch", type(exc).__name__, exc_info=True)
         session_id, error = None, type(exc).__name__
@@ -907,7 +1041,9 @@ def _escalate(
         # A copy, like the dispatcher gets: an escalator that changes the live entry
         # (or adds a value JSON cannot hold to its ``detail``) must not be able to
         # make the ledger unsavable.
-        recorded = bool(escalator.escalate(copy.deepcopy(entry), decision.reason))
+        handed_off = escalator.escalate(copy.deepcopy(entry), decision.reason)
+        _refuse_awaitable(handed_off, "escalate")
+        recorded = bool(handed_off)
     except Exception as exc:
         logger.warning("escalator raised %s; treated as not recorded", type(exc).__name__, exc_info=True)
         recorded, error = False, type(exc).__name__

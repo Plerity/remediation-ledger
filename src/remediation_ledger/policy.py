@@ -56,6 +56,7 @@ __all__ = [
     "decide",
     "evaluate_mass_failure",
     "is_allowed_kind",
+    "MAX_COUNT_SETTING",
     "is_sensitive_surface",
     "kind_leaf",
     "within_business_window",
@@ -88,10 +89,13 @@ def clean_text(text: str, limit: int = 200) -> str:
     and NUL, and invisible format characters) become a space, and the result is
     cut to ``limit`` characters. ``kind``, ``surface`` and ``owner`` come from
     your signal source; a notifier that renders them as text should not be
-    handed a forged extra line or a terminal escape sequence.
+    handed a forged extra line or a terminal escape sequence. A ``limit`` below 3
+    gives that many dots (``""`` for 0): the result is never longer than ``limit``.
     """
     cleaned = "".join(ch if ch.isprintable() else " " for ch in text)
-    return cleaned if len(cleaned) <= limit else cleaned[: limit - 3] + "..."
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: limit - 3] + "..." if limit >= 3 else "..."[: max(limit, 0)]  # never longer than ``limit``
 
 
 def _fold(text: str) -> str:
@@ -106,11 +110,19 @@ _MAX_HOURS = 24.0 * 365 * 10
 _MAX_DAYS = 365.0 * 10
 
 
-def _check_int(name: str, value: object, minimum: int) -> None:
+#: Largest accepted count setting (``max_inflight``, ``max_attempts``, ``min_occurrences``, ...).
+#: A value of thousands of digits would otherwise pass construction and then fail inside a
+#: message every cycle, and nothing sensible needs more than a billion.
+MAX_COUNT_SETTING = 10**9
+
+
+def _check_int(name: str, value: object, minimum: int, maximum: int = MAX_COUNT_SETTING) -> None:
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"{name} must be an int, got {type(value).__name__}")
     if value < minimum:
         raise ValueError(f"{name} must be >= {minimum}")
+    if value > maximum:
+        raise ValueError(f"{name} must be <= {maximum}")
 
 
 def _check_number(name: str, value: object, *, maximum: float, allow_negative: bool) -> None:
@@ -163,7 +175,7 @@ class PolicyConfig:
             ``"AUTH"`` and the fullwidth form of ``auth`` both match ``"auth"``.
             It does not see through zero-width characters or percent-encoding.
 
-    Limits:
+    Limits (every count setting below is an ``int`` of at most 1,000,000,000):
         max_inflight: fix sessions live at once. Spent as a budget in each run.
         max_attempts: fixes tried per fingerprint before it goes to a human.
         cooldown_hours: wait after a fix is dispatched before trying again.
@@ -199,7 +211,8 @@ class PolicyConfig:
         stale_detected_days: resolve a detected entry that has been absent this
             long.
 
-    Time window (used only when ``business_hours_only`` is true):
+    Time window (used only when ``business_hours_only`` is true, which must be a
+    ``bool``: a string such as ``"false"`` is refused, not read as true):
         business_start_hour, business_end_hour: local hours, ``start <= hour <
             end``. A window that crosses midnight is not supported.
         business_timezone: an IANA name (``"America/Denver"``) or ``"UTC"``.
@@ -250,6 +263,9 @@ class PolicyConfig:
         _check_number("stale_active_hours", self.stale_active_hours, maximum=_MAX_HOURS, allow_negative=True)
         for name in ("stale_escalated_days", "stale_detected_days"):
             _check_number(name, getattr(self, name), maximum=_MAX_DAYS, allow_negative=True)
+        if not isinstance(self.business_hours_only, bool):
+            # the string "false" is truthy: it would switch the window on, the opposite of what was meant
+            raise TypeError(f"business_hours_only must be a bool, got {type(self.business_hours_only).__name__}")
         _check_int("business_start_hour", self.business_start_hour, 0)
         _check_int("business_end_hour", self.business_end_hour, 0)
         if not 0 <= self.business_start_hour < self.business_end_hour <= 24:

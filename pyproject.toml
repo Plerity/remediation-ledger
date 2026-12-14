@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "remediation-ledger"
-version = "0.1.0"
+version = "0.1.1"
 description = "A fingerprint-keyed remediation ledger and a deterministic policy for automated fix loops: act once per new failure, cap attempts, escalate to a human, trip a breaker on a burst of new failures, resolve only after consecutive green runs."
 readme = "README.md"
 license = "Apache-2.0"

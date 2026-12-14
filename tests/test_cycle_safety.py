@@ -89,7 +89,7 @@ def test_an_undelivered_save_failure_alert_is_retried(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a user that permissions apply to")
 def test_a_read_only_ledger_directory_stops_six_ticks_from_launching_anything(tmp_path: Path) -> None:
-    # The reader's scenario: the process is restarted every tick (a fresh ledger object each time)
+    # The process is restarted every tick (a fresh ledger object each time)
     # and the directory cannot be written. Before write-ahead this started one fix per tick.
     locked = tmp_path / "locked"
     locked.mkdir()
@@ -247,7 +247,7 @@ def test_a_zero_count_is_valid(tmp_path: Path) -> None:
 def test_a_session_id_that_is_not_a_string_is_recorded_as_one_and_does_not_corrupt_the_ledger(
     tmp_path: Path, session_id: object
 ) -> None:
-    # The reader's scenario: restart every tick, max_attempts=2, a dispatcher that returns a job number.
+    # Restart every tick, max_attempts=2, a dispatcher that returns a job number.
     cfg = PolicyConfig(allowed_kinds=CFG.allowed_kinds, max_attempts=2)
     dispatched = 0
 

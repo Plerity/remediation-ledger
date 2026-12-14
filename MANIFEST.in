@@ -1,4 +1,4 @@
-include LICENSE NOTICE README.md SECURITY.md pyproject.toml
+include LICENSE NOTICE README.md CHANGELOG.md SECURITY.md pyproject.toml
 recursive-include src *.py py.typed
 recursive-include tests *.py
 recursive-include examples *.py

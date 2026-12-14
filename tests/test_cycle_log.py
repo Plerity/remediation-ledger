@@ -53,10 +53,17 @@ def test_append_writes_one_compact_line_per_cycle(tmp_path: Path) -> None:
 
 
 def test_append_never_raises_and_reports_failure(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    bad = tmp_path / "no_dir" / "sub" / "cycles.jsonl"
+    (tmp_path / "a_file").write_text("not a directory", encoding="utf-8")
+    bad = tmp_path / "a_file" / "sub" / "cycles.jsonl"  # a parent that is a regular file cannot be made a directory
     with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
         assert append_cycle(bad, {"ok": True}, NOW, max_rows=500, max_days=30.0) is False
     assert any("append failed" in r.getMessage() for r in caplog.records)
+
+
+def test_append_creates_a_missing_directory(tmp_path: Path) -> None:
+    path = tmp_path / "no_dir" / "sub" / "cycles.jsonl"
+    assert append_cycle(path, {"ok": True}, NOW, max_rows=500, max_days=30.0) is True
+    assert _rows(path)[0]["ok"] is True
 
 
 def test_append_reports_failure_for_a_record_json_cannot_encode(tmp_path: Path) -> None:

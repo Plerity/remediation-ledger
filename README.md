@@ -24,8 +24,16 @@ counts, status, times and session ids. The cycle log holds the counts of each
 cycle and one outcome per fingerprint (fingerprint, `kind`, `surface`, `owner`,
 the policy's reason, the action taken, the session id), but not `detail`. Next
 to those it creates only a `.tmp` sibling during a write, and, if it finds a
-ledger it cannot read, a `<ledger>.corrupt-<UTC time>` copy of that file (see
-"Limits"). Both files are created with the process's default permissions.
+ledger whose content it cannot parse, a `<ledger>.corrupt-<UTC time>` file (the
+old file, renamed; see "Limits"). A new file is created with the process's
+default permissions; a file that is rewritten keeps the permission bits it had,
+so a `chmod 600` stays (where the file system allows it: on one that refuses
+`chmod`, the new file keeps the bits it was created with and the save goes on;
+if the file's bits cannot be read at all, for a reason other than "it does not
+exist" such as a stale network mount or an I/O error, the save fails and is
+retried, rather than rewriting the file with the default permissions; if it
+keeps failing, the loop stays stopped and its save-failure alert says so).
+The directory of either file is created if it is missing.
 
 ## Install
 
@@ -154,31 +162,47 @@ and tuples are lists, so `{502: "x"}` is stored as `{"502": "x"}` and nothing yo
 keep a reference to can change it later. A `str` or `int` subclass is converted
 to a plain `str` or `int`.
 
-**What the ledger keeps is bounded.** The caps apply to the state, not only to
-each incoming signal. When an observation carries a non-empty `detail`, it
-*replaces* the entry's stored `detail`; it is not merged across cycles, so a
-fingerprint seen a million times still holds one observation's worth of detail.
-An observation with no detail leaves what is stored. Duplicate signals for one
-fingerprint in one read are merged (counts add and saturate at 10**15, the first
-non-blank owner wins, the lowest priority wins, details merge with later keys
-winning, `kind` and `surface` of the first signal are kept). If the merged detail
-would break a cap, the first signal's detail is kept, the later one is dropped,
-`CycleResult.detail_dropped` counts it and a warning is logged; the merge never
-raises. `Signal.detail` is the signal's own copy; changing it after construction
-is not supported (the next `run_cycle` raises `TypeError` for it).
+**What the ledger keeps is bounded in count, depth and integer size, not in
+bytes.** The caps apply to the state, not only to each incoming signal: nesting,
+the number of dicts and lists, and the size of an integer. A string can still be
+as long as you make it, so keep long text out of `detail`. When an observation
+carries a non-empty `detail`, it *replaces* the entry's stored `detail`; it is
+not merged across cycles, so a fingerprint seen a million times still holds one
+observation's worth of detail. An observation with no detail leaves what is
+stored. Duplicate signals for one fingerprint in one read are merged one after
+the other, in the order given: counts add and saturate at 10**15, the first
+non-blank owner wins, the lowest priority wins, details merge by key with later
+keys winning, and `kind` and `surface` of the first signal are kept. If adding a
+signal's detail would leave the merged detail with more than 100,000 dicts and
+lists, that signal's detail alone is dropped (the detail merged so far is kept
+and the signals after it are still merged in), `CycleResult.detail_dropped`
+counts it and a warning is logged; the merge never raises for it. The merge takes
+time in proportion to the size of the details. `Signal.detail` is the signal's own
+copy; changing it after construction is not supported (the next `run_cycle`
+raises `TypeError` for it). A `Signal` can be hashed (the hash leaves `detail`
+out) and compares equal when every field is equal.
 
 `signals` may be any iterable of `Signal`; it is read once, into a list (a
 generator is not mistaken for an empty read). A dispatcher's session id is
 converted with `str()` if it is not already a string (and cut to 500
 characters), so a job number or a UUID is recorded instead of corrupting the
 file, and an id of `0` or `""` still counts as a started fix. `cycle_log` may not
-be the ledger file, nor its `.tmp` or `.corrupt-*` siblings: `run_cycle` raises
-`ValueError` at once, because rows appended to the ledger would make it
-unreadable.
+be the ledger file, nor its `.tmp` or `.corrupt-*` siblings, nor a hard link to
+the ledger, nor a symlink loop: `run_cycle` raises `ValueError` at once, because
+rows appended to the ledger would make it unreadable. A relative `cycle_log` is
+read against the current directory at each call (the ledger's path is fixed when
+it is built), so pass an absolute path if the process can change directory.
+`run_cycle` also checks its other arguments before it changes anything: `shadow`
+must be a `bool` (the string `"false"` is refused, not read as true),
+`blocking_sources` may hold only `str`, and the retention bounds must be sensible.
+`PolicyConfig(business_hours_only=...)` must be a `bool` for the same reason.
 
 It returns a `CycleResult` with the counts and one `Outcome` per fingerprint
 (`dispatched`, `skipped`, `capped`, `held`, `escalated`, `launch_failed`, ...).
-The same data is the cycle-log row.
+It also reports how many fix sessions are live when the cycle ends (`active`) and
+how many hours old the oldest is (`oldest_active_hours`, `None` when none is), so
+a session that is stuck holding a slot shows without reading the ledger. The same
+data is the cycle-log row.
 
 The three things you supply are `typing.Protocol` classes in
 `remediation_ledger.protocols`: `Dispatcher.dispatch(entry) -> str | None` (it
@@ -187,7 +211,15 @@ gets its own deep copy of the entry as it was before this attempt, so
 that copy reaches the ledger, even when the launch fails),
 `Notifier.notify(title, summary, severity) -> bool` and
 `Escalator.escalate(entry, reason) -> bool`. Each reports failure in its return
-value; an exception is caught, logged and treated the same way.
+value; an exception is caught, logged and treated the same way. The three
+methods must be plain (synchronous) functions: `run_cycle` raises `TypeError` at
+the start if one is an `async def` (also in shadow mode and for a failed read,
+where the method would not be called, so that the mistake shows before you go
+live), and an awaitable returned anyway is counted as a failed call and closed
+if it can be (so an async escalator can never mute a failure without handing it
+off). A `Task` or `Future` has no `close()`: one that your dispatcher already
+scheduled keeps running, but the cycle records a failed launch, because it cannot
+know the work finished.
 
 ## The state machine
 
@@ -240,7 +272,11 @@ rejects empty entries. `PolicyConfig` refuses a bare `str` (or `bytes`) for
 be read as a collection of characters and `"Error" in "TimeoutError"` would let
 `kind="Error"` through; lists and sets are accepted and stored as `frozenset`.
 `sensitive_surfaces` folds case and Unicode compatibility forms before
-comparing.
+comparing. Every count setting (`max_inflight`, `max_attempts`,
+`max_launch_failures`, `min_occurrences`, `mass_failure_threshold`,
+`resolution_green_runs`) is an `int` of at most 1,000,000,000 and is refused above
+that, so that a value of thousands of digits cannot pass construction and then fail
+inside a message on every cycle.
 
 ## Design invariants
 
@@ -268,7 +304,9 @@ brackets.
   64-level `detail` needs about 140 spare frames when saved, and saving fails,
   and stops the cycle, if the caller is already nearly at the recursion limit)
   (`test_state_caps.py`, `test_boundary.py`, `test_cycle_safety.py`,
-  `test_hardening.py`, `test_ledger.py`).
+  `test_hardening.py`, `test_ledger.py`, `test_argument_checks.py`). Merging
+  duplicate signals gives exactly the result of merging them one at a time, also
+  at the caps (`test_merge_equivalence.py`).
 * **Hysteresis.** A fingerprint is resolved only after `resolution_green_runs`
   consecutive reads without it; a sighting in between restarts the count
   (`test_cycle.py`, `test_ledger.py`).
@@ -302,10 +340,13 @@ brackets.
   pass, and retried if delivery failed), and nothing dispatched that run
   (`test_cycle.py`, `test_policy.py`).
 * **Durable state.** The ledger path may not be inside the system temporary
-  directory (below), writes are atomic and flushed, and a ledger that cannot be
-  read is moved aside, not overwritten (`test_ledger.py`). The cycle log can
-  lose at most the row being written when a process dies, never earlier rows
-  (`test_hardening.py`).
+  directory (below), writes are atomic and flushed, and a ledger with bad
+  content is moved aside, not overwritten (`test_ledger.py`); one that cannot be
+  read at all raises and is left alone (`test_state_caps.py`). A ledger is
+  loaded without changing the interpreter's recursion limit, also from a nearly
+  full stack (`test_decode_thread.py`), and a rewrite keeps a file's permission
+  bits (`test_files_and_paths.py`). The cycle log can lose at most the row being
+  written when a process dies, never earlier rows (`test_hardening.py`).
 * **Daylight saving.** The business-hours window uses a time zone name and the
   time zone database, not a fixed offset; there are tests on both sides of the
   spring and autumn changes in `America/Denver` (`test_policy.py`).
@@ -345,12 +386,24 @@ cannot slip in. SHA-1 is used only as a short stable key (the call passes
 * **Not thread-safe, not process-safe, no file lock.** Run one runner, on a
   timer. Two runners sharing a ledger file overwrite each other's changes. If
   you cannot guarantee one runner, take an operating-system lock around each
-  cycle yourself.
+  cycle yourself. A common way to end up with two is a cycle that outlasts the
+  timer's interval: a dispatcher, escalator or notifier that blocks for longer
+  than the interval lets the next tick start while the last is still running.
+  Keep those calls short (start the work and return its id), or make the timer
+  skip a tick while the last cycle is still running.
 * **A change of fingerprint scheme orphans entries.** Old entries stay in the
   file and nothing observes them again; escalated ones can only be closed with
   `confirmed_recovered`. The same failures reappear under new fingerprints, as
   a burst that the breaker will probably catch. Start a new ledger file, or
   migrate the keys, when you change what goes into a fingerprint.
+* **An entry keeps the `kind`, `surface` and `owner` of its first sighting.**
+  Later observations refresh the times, counts and `detail`, but do not change
+  those three (an owner is filled in only if the entry has none). The policy
+  reads `kind` and `surface` from the entry, so changing them under an existing
+  fingerprint would change what a failure that is already tracked is allowed to
+  do. A failure whose kind or surface can change should have them in its
+  fingerprint, so that a change starts a new entry; a changed owner is changed
+  in the ledger by hand (`entry.owner = ...`, then `save()`).
 * **The policy decides eligibility; your dispatcher decides what "fix" means.**
   The library cannot tell whether a fix worked, only whether the failure kept
   appearing. Quiet runs are only meaningful if every read covers the same window
@@ -376,15 +429,17 @@ cannot slip in. SHA-1 is used only as a short stable key (the call passes
   stopped between the intent and the result stays `dispatched`, indefinitely,
   and counts against `max_inflight` (unless the failure goes quiet: K quiet
   reads resolve such an entry whether or not the reaper is on). That is the
-  price of "never start a fix twice". If you turn the reaper on, remember that the library cannot see the
-  session: it only compares the dispatch time with `stale_active_hours`. A
-  session that is still working after that long is released, and the policy may
-  then start a second, concurrent fix for the same failure. So set it longer
-  than your longest fix. The cooldown is kept on release, so the earliest second
-  launch is the later of `stale_active_hours` and `cooldown_hours` after the
-  first; `max_attempts` still bounds the total. It is off by default because the
-  guess can be wrong, and a wrong guess starts a duplicate fix. The other two
-  reapers are also off by default.
+  price of "never start a fix twice". `CycleResult.active` and
+  `oldest_active_hours` show such a stuck slot. If you turn the reaper on,
+  remember that the library cannot see the session: it only compares the
+  dispatch time with `stale_active_hours`. A session that is still working after
+  that long is released, and the policy may then start a second, concurrent fix
+  for the same failure. So set it longer than your longest fix. The cooldown is
+  kept on release, so the earliest second launch is the later of
+  `stale_active_hours` and `cooldown_hours` after the first; `max_attempts` still
+  bounds the total. It is off by default because the guess can be wrong, and a
+  wrong guess starts a duplicate fix. The other two reapers are also off by
+  default.
 * **A crash can still lose the record of a fix, in a small window.** The intent
   is saved before the dispatcher is called, so a process that dies earlier
   starts nothing, and one that dies during or after the call leaves a
@@ -426,9 +481,15 @@ cannot slip in. SHA-1 is used only as a short stable key (the call passes
 * **Entries are never deleted.** The ledger grows with the number of distinct
   fingerprints ever seen, and every save rewrites the whole file, with a flush
   and a check of every row. A cycle that escalates N fingerprints does N + 2
-  saves, so its cost grows with N times the ledger size (an independent reader
-  measured about 2.4 s for one cycle with 200 entries and 200 escalations, and
-  more than a minute at 2,000). Prune it yourself if that matters.
+  saves, so its cost grows with N times the ledger size. Measured with Python
+  3.12, one thread, on a shared Linux machine, for one cycle that escalates every
+  entry of a synthetic ledger of N entries (the best of three runs each): about
+  1.6 s for 200, 6.2 s for 500 and 20 s for 1,000. The cycle log is bounded by
+  rows and age, not by size: each row holds one outcome per present fingerprint,
+  roughly 300 bytes each (measured 245 to 313 with short `kind`, `surface` and
+  `owner` strings; longer ones make it larger), so with the default 500 rows and
+  1,000 fingerprints present in every read the log can reach about 150 MB; lower
+  `max_cycle_rows` if that matters. Prune the ledger yourself if its size matters.
 * **A ledger with bad content is replaced by an empty one; one that cannot be
   read is not.** A file that is not valid JSON or UTF-8, is not an object, or
   holds a row that is not understood (wrong type, unknown status, a `detail`
@@ -440,7 +501,30 @@ cannot slip in. SHA-1 is used only as a short stable key (the call passes
   (permission denied, an I/O error, a flaky network file system) is a different
   case: `RemediationLedger(path)` raises the `OSError` and leaves the file where
   it is, because replacing a good ledger with an empty one on a transient error
-  would lose every attempt count and escalation flag.
+  would lose every attempt count and escalation flag. Likewise a valid ledger
+  loaded from a nearly full stack is not quarantined: on Python 3.10 and 3.11
+  the JSON decoder shares the frame budget, so a `RecursionError` while decoding
+  is retried once on a new thread, which starts with an empty call stack, and
+  only a file that is too deep even there (deep on its own) is treated as bad
+  content. A file that nests more than 100 levels (nothing this library writes
+  does) is never handed to the decoder at all: a linear scan of the text (about
+  25 to 30 ms per MB for a ledger this library wrote) finds it first and it is set
+  aside as bad content, on whatever thread builds the ledger. So a hostile or
+  damaged ledger file cannot make the decoder
+  overflow its C stack, even on a thread whose stack your program made small with
+  `threading.stack_size()`. The retry
+  changes nothing process-wide (the interpreter's recursion
+  limit is never touched, so other threads of your program are not affected); the
+  helper thread lives for the length of that one decode. If the thread cannot be
+  started, the constructor raises the `RuntimeError` and leaves the file where it
+  is.
+* **Run the loop on a thread with a normal stack.** The scan above is the only
+  protection against deep nesting; the rest of the library is ordinary Python, and
+  on a thread whose stack is made very small it has no such protection. In
+  testing, building, saving and reloading a ledger with a 64-level `detail` on a
+  thread with a 128 KiB stack crashed Python 3.10 (the same in 0.1.0); the same
+  run with 256 KiB or more, and on Python 3.12 and 3.14 at 128 KiB, did not. Leave
+  `threading.stack_size()` at its default for the thread that runs the loop.
 * **Writes are as durable as the file system.** Saves use a flushed temporary
   file and `os.replace`; the containing directory is not fsynced.
 * **A hand-edited ledger is trusted.** Anyone who can write the file can mark a
@@ -451,23 +535,25 @@ cannot slip in. SHA-1 is used only as a short stable key (the call passes
   `surface` and `owner` go into notification text and escalation reasons after
   control and invisible characters are replaced by spaces and long values are cut
   (`policy.clean_text`); the ledger and the cycle log keep the original values,
-  and `detail` goes to the ledger only (as stored, see above). If they can contain secrets or text
-  written by someone you do not trust, clean them before you build a `Signal`. If
-  your dispatcher passes an entry to an AI agent, treat those fields as
-  untrusted input. Both files are created with the process's default permissions
-  (often readable by other local users); set the directory's mode if that
-  matters.
+  and `detail` goes to the ledger only (as stored, see above). If they can
+  contain secrets or text written by someone you do not trust, clean them before
+  you build a `Signal`. If your dispatcher passes an entry to an AI agent, treat
+  those fields as untrusted input. New files are created with the process's
+  default permissions (often readable by other local users); `chmod` them once
+  (a rewrite keeps the bits) or set the directory's mode if that matters.
 * **Cycle-log failures do not stop the loop.** If a row cannot be written, a
   warning is logged and `CycleResult.cycle_logged` is `False`; nothing is
   raised. A crash while a row is being written loses at most that row. Breaker
   and save-failure alerts are deduplicated through the cycle log, so a deleted or
   damaged log, a log directory that stops being writable, or `max_cycle_rows`
   trimming the alert row while an incident continues makes the alert go out
-  again. Retention arguments must be sensible: `max_cycle_rows` at least 1,
+  again. Retention arguments must be sensible: `max_cycle_rows` from 1 to
+  1,000,000,000,
   `max_cycle_days` above 0 and at most 36,500 (0 is refused, not read as
   "unlimited", and a larger value is refused because it would make the cutoff
   date overflow and silently stop all trimming). A damaged or deeply nested line
-  in the log is skipped when it is read.
+  in the log is skipped when it is read (on a thread with a normal stack: see
+  "Run the loop on a thread with a normal stack" above).
 * **Business hours** are whole local hours within one day (`start < end`, no
   window across midnight), on the weekdays you list.
 * **Tested on Linux.** The tests were run on Python 3.10, 3.11, 3.12, 3.13 and
@@ -525,8 +611,9 @@ python -m pytest tests/
 No mocking library is used. The tests drive the real ledger and real files
 under pytest's `tmp_path`, with small fake dispatchers, notifiers and
 escalators that record their calls. A few tests use pytest's `monkeypatch` to
-make `os.replace` fail, to point `tempfile.tempdir` somewhere else, or to make a
-function raise, so that the failure paths can be exercised. Time is passed in,
+make `os.replace` fail, to point `tempfile.tempdir` somewhere else, to make a
+function raise, or to shrink a size cap so that a test needs less data, so that
+the failure paths can be exercised. Time is passed in,
 so no test depends on the clock except the two that check the default.
 
 ## How this was written

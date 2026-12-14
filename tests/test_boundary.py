@@ -46,7 +46,7 @@ def nested(levels: int) -> dict[str, Any]:
 
 
 def test_int_keys_are_normalised_so_a_restart_cannot_mix_them_with_strings(tmp_path: Path) -> None:
-    # The reader's repro: a status-code keyed detail, a process started once per tick.
+    # A status-code keyed detail, with a process started once per tick.
     cfg = PolicyConfig(allowed_kinds=CFG.allowed_kinds, max_inflight=5)
     dispatcher, escalator = FakeDispatcher(), FakeEscalator()
     results = []

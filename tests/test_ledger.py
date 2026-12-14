@@ -745,3 +745,15 @@ def test_a_symlink_into_the_temp_directory_is_resolved_and_refused(
 def test_a_string_path_is_accepted(tmp_path: Path) -> None:
     led = RemediationLedger(str(tmp_path / "ledger.json"), allow_temporary=True)
     assert led.path == tmp_path / "ledger.json"
+
+
+def test_an_entry_keeps_the_kind_surface_and_owner_of_its_first_sighting(tmp_path: Path) -> None:
+    led = new_ledger(tmp_path / "ledger.json")
+    observe(led, kind="TimeoutError", surface="first surface", owner=None)
+    observe(led, kind="KeyError", surface="second surface", owner="late-owner", now=NOW + timedelta(minutes=5))
+    observe(led, kind="ValueError", surface="third surface", owner="another-owner", now=NOW + timedelta(minutes=10))
+    entry = led.get("fp1")
+    assert entry is not None
+    assert (entry.kind, entry.surface) == ("TimeoutError", "first surface")  # what the policy reads, never changed
+    assert entry.owner == "late-owner"  # filled in once, by the first observation that has one
+    assert entry.occurrences == 9 and entry.last_seen == (NOW + timedelta(minutes=10)).isoformat()
