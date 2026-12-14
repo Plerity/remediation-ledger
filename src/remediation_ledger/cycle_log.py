@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from ._filemode import open_like
+from .ledger import _RETRY_MAX_DEPTH, _nests_deeper_than
 
 __all__ = [
     "MAX_RETENTION_DAYS",
@@ -86,9 +87,9 @@ def check_retention(max_rows: int, max_days: float) -> None:
 def read_cycles(cycles_p: Path | str | os.PathLike[str]) -> list[dict[str, Any]]:
     """Return the rows of a cycle log, oldest first.
 
-    A missing or unreadable file gives ``[]``. A line that is not a JSON object
-    is skipped, so one damaged row never hides the rest. Bytes that are not
-    valid UTF-8 are replaced, not raised.
+    A missing or unreadable file gives ``[]``. A line that is not a JSON object,
+    or that nests more than 100 levels, is skipped, so one damaged row never
+    hides the rest. Bytes that are not valid UTF-8 are replaced, not raised.
     """
     try:
         text = Path(cycles_p).read_text(encoding="utf-8", errors="replace")
@@ -98,6 +99,9 @@ def read_cycles(cycles_p: Path | str | os.PathLike[str]) -> list[dict[str, Any]]
     for line in text.splitlines():
         line = line.strip()
         if not line:
+            continue
+        # The decoder must not see a line this deep: on a small thread stack it could crash.
+        if _nests_deeper_than(line, _RETRY_MAX_DEPTH):
             continue
         try:
             obj = json.loads(line)
@@ -144,6 +148,10 @@ def trim_cycles(
             continue
         ts_ok = True
         try:
+            # Scanned before the decoder, as in read_cycles, and decoded the way json.loads decodes bytes.
+            text = stripped.decode(json.detect_encoding(stripped), "surrogatepass")
+            if _nests_deeper_than(text, _RETRY_MAX_DEPTH):
+                raise RecursionError("cycle log line nests too deeply")  # kept below, like a line that cannot be parsed
             obj = json.loads(stripped)
             ts_str = obj.get("ts", "") if isinstance(obj, dict) else ""
             if ts_str:
@@ -236,9 +244,9 @@ def read_state_checked(
     """Return ``(state, problem)``; ``problem`` is ``None`` unless the file was bad.
 
     A missing file is a clean first run (``problem=None``). A file that exists
-    but is unreadable, not valid JSON, or not a JSON object has lost whatever it
-    held, and the next write would destroy the evidence. It is moved to
-    ``<name>.corrupt`` (``quarantine=False`` leaves it in place) and the problem
+    but is unreadable, not valid JSON (or nested more than 100 levels), or not a
+    JSON object has lost whatever it held, and the next write would destroy the
+    evidence. It is moved to ``<name>.corrupt`` (``quarantine=False`` leaves it in place) and the problem
     is reported. Never raises.
     """
     path = Path(path)
@@ -248,10 +256,14 @@ def read_state_checked(
         return {}, None
     except OSError as exc:
         return {}, f"state file unreadable ({type(exc).__name__}); previous state reset"
-    try:
-        data = json.loads(raw)
-    except (ValueError, RecursionError):
-        data = None
+    except UnicodeDecodeError:
+        raw = ""  # not UTF-8: bad content, set aside below like any file that is not JSON
+    data = None
+    if not _nests_deeper_than(raw, _RETRY_MAX_DEPTH):  # a too-deep file is bad content and never reaches the decoder
+        try:
+            data = json.loads(raw)
+        except (ValueError, RecursionError):
+            pass
     if isinstance(data, dict):
         return data, None
     if not quarantine:

@@ -489,7 +489,8 @@ cannot slip in. SHA-1 is used only as a short stable key (the call passes
   roughly 300 bytes each (measured 245 to 313 with short `kind`, `surface` and
   `owner` strings; longer ones make it larger), so with the default 500 rows and
   1,000 fingerprints present in every read the log can reach about 150 MB; lower
-  `max_cycle_rows` if that matters. Prune the ledger yourself if its size matters.
+  `max_cycle_rows` if that matters. The depth scan adds roughly 45 ms per MB of
+  cycle log read on each trim. Prune the ledger yourself if its size matters.
 * **A ledger with bad content is replaced by an empty one; one that cannot be
   read is not.** A file that is not valid JSON or UTF-8, is not an object, or
   holds a row that is not understood (wrong type, unknown status, a `detail`
@@ -508,22 +509,23 @@ cannot slip in. SHA-1 is used only as a short stable key (the call passes
   only a file that is too deep even there (deep on its own) is treated as bad
   content. A file that nests more than 100 levels (nothing this library writes
   does) is never handed to the decoder at all: a linear scan of the text (about
-  25 to 30 ms per MB for a ledger this library wrote) finds it first and it is set
-  aside as bad content, on whatever thread builds the ledger. So a hostile or
-  damaged ledger file cannot make the decoder
-  overflow its C stack, even on a thread whose stack your program made small with
-  `threading.stack_size()`. The retry
-  changes nothing process-wide (the interpreter's recursion
-  limit is never touched, so other threads of your program are not affected); the
-  helper thread lives for the length of that one decode. If the thread cannot be
-  started, the constructor raises the `RuntimeError` and leaves the file where it
-  is.
-* **Run the loop on a thread with a normal stack.** The scan above is the only
+  25 to 30 ms per MB for a ledger this library wrote) finds it first and it is
+  set aside as bad content, on whatever thread builds the ledger. So a hostile
+  or damaged ledger file cannot make the decoder overflow its C stack, even on a
+  thread whose stack your program made small with `threading.stack_size()`. The
+  retry changes nothing process-wide (the interpreter's recursion limit is never
+  touched, so other threads of your program are not affected); the helper thread
+  lives for the length of that one decode. If the thread cannot be started, the
+  constructor raises the `RuntimeError` and leaves the file where it is.
+* **Run the loop on a thread with a normal stack.** The scan above (which also
+  runs before the cycle log and the state file are decoded) is the only
   protection against deep nesting; the rest of the library is ordinary Python, and
   on a thread whose stack is made very small it has no such protection. In
   testing, building, saving and reloading a ledger with a 64-level `detail` on a
   thread with a 128 KiB stack crashed Python 3.10 (the same in 0.1.0); the same
-  run with 256 KiB or more, and on Python 3.12 and 3.14 at 128 KiB, did not. Leave
+  run with 256 KiB or more, and on Python 3.12 and 3.14 at 128 KiB, did not. On
+  a 64 KiB stack, Python 3.14.11 raised `RecursionError` inside the constructor
+  for a deeply nested ledger file, so the file was left where it was. Leave
   `threading.stack_size()` at its default for the thread that runs the loop.
 * **Writes are as durable as the file system.** Saves use a flushed temporary
   file and `os.replace`; the containing directory is not fsynced.
@@ -548,12 +550,15 @@ cannot slip in. SHA-1 is used only as a short stable key (the call passes
   damaged log, a log directory that stops being writable, or `max_cycle_rows`
   trimming the alert row while an incident continues makes the alert go out
   again. Retention arguments must be sensible: `max_cycle_rows` from 1 to
-  1,000,000,000,
-  `max_cycle_days` above 0 and at most 36,500 (0 is refused, not read as
-  "unlimited", and a larger value is refused because it would make the cutoff
-  date overflow and silently stop all trimming). A damaged or deeply nested line
-  in the log is skipped when it is read (on a thread with a normal stack: see
-  "Run the loop on a thread with a normal stack" above).
+  1,000,000,000, `max_cycle_days` above 0 and at most 36,500 (0 is refused, not
+  read as "unlimited", and a larger value is refused because it would make the
+  cutoff date overflow and silently stop all trimming). A damaged line in the
+  log, or one nested more than 100 levels, is skipped when it is read, found by
+  the same scan as for the ledger (on a thread with a normal stack: see "Run the
+  loop on a thread with a normal stack" above). The state file is treated the
+  same way: nested more than 100 levels, it is set aside as bad content.
+  `write_state` and `append_cycle` do not refuse a value that deep, so keep your
+  own state and rows shallower than that.
 * **Business hours** are whole local hours within one day (`start < end`, no
   window across midnight), on the weekdays you list.
 * **Tested on Linux.** The tests were run on Python 3.10, 3.11, 3.12, 3.13 and

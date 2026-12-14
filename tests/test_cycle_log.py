@@ -320,3 +320,40 @@ def test_an_unreadable_state_path_is_reported_and_not_quarantined(tmp_path: Path
     state, problem = read_state_checked(path)
     assert state == {}
     assert problem is not None and "unreadable" in problem
+
+
+def test_a_state_file_that_is_not_utf8_is_set_aside_instead_of_raising(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    payload = b'{"a": "\xff\xfe"}'  # a stray non-UTF-8 byte pair, as a damaged sector might leave
+    path.write_bytes(payload)
+    state, problem = read_state_checked(path)
+    assert state == {}
+    assert problem is not None and "quarantined as .corrupt" in problem
+    assert not path.exists() and path.with_name("state.json.corrupt").read_bytes() == payload  # evidence kept
+    assert read_state(path) == {}  # the file is gone: a clean first run
+
+
+def test_a_state_file_that_is_not_utf8_is_left_in_place_when_asked(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    path.write_bytes(b'{"a": "\xff"}')
+    state, problem = read_state_checked(path, quarantine=False)
+    assert state == {}
+    assert problem is not None and "left in place" in problem
+    assert path.read_bytes() == b'{"a": "\xff"}' and not path.with_name("state.json.corrupt").exists()
+
+
+def test_read_state_of_a_file_that_is_not_utf8_never_raises(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    path.write_bytes(b"\xff\xff")
+    assert read_state(path) == {}
+    assert path.with_name("state.json.corrupt").exists()
+
+
+def test_trim_decodes_a_row_as_json_loads_does_so_an_encoded_lone_surrogate_does_not_keep_an_old_row(tmp_path: Path) -> None:
+    path = tmp_path / "cycles.jsonl"
+    old = (NOW - timedelta(days=99)).isoformat()
+    # ED A0 80 is the UTF-8 encoding of a lone surrogate: json.loads(bytes) accepts it, and so must the scan before it
+    old_row = b'{"ts": "' + old.encode() + b'", "tag": "\xed\xa0\x80"}\n'
+    path.write_bytes(old_row + json.dumps({"ts": NOW.isoformat()}).encode() + b"\n")
+    trim_cycles(path, NOW, max_rows=500, max_days=30.0)
+    assert [r["ts"] for r in _rows(path)] == [NOW.isoformat()]  # the old row is trimmed, as before 0.1.2

@@ -18,6 +18,7 @@ import sys
 import textwrap
 import threading
 import time
+import tracemalloc
 from typing import Any
 
 import pytest
@@ -274,8 +275,19 @@ def test_the_depth_scan_reads_on_past_a_string_with_many_escapes(escapes: int) -
     string = '"' + "\\x" * escapes + '"'  # the scan skips a string a few escapes at a time: a boundary must not lose its place
     assert scan("[" + string + "[" * 100, 100) is True  # 101 levels after the string
     assert scan("[" + string + "[" * 99, 100) is False
-    assert scan('["' + "\\x" * escapes + "\\\n" + "[" * 200, 100) is False  # an escape the decoder refuses ends the scan
+    assert scan('["' + "\\x" * escapes + '\\\n"' + "[" * 200, 100) is False  # an escape the decoder refuses ends the scan, even with a closing quote after it
     assert scan('["' + "\\x" * escapes + "\\", 100) is False  # a lone backslash at the end of the text
+
+
+def test_the_depth_scan_needs_no_memory_for_a_string_with_many_escapes() -> None:
+    text = '["' + "\\x" * 500_000 + '"]'  # one regex match over the whole string kept match state for every escape (over 100 bytes each)
+    tracemalloc.start()
+    try:
+        assert ledger_module._nests_deeper_than(text, 100) is False
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 1_000_000
 
 
 def test_the_limit_is_exactly_one_hundred_levels() -> None:
@@ -415,7 +427,7 @@ def test_a_normal_ledger_still_loads_when_the_host_made_thread_stacks_small(tmp_
 CALLER_THREAD_SCRIPT = """
 import sys, threading
 size = int(sys.argv[2])
-while True:  # the smallest size the platform accepts is at least what was asked for (it is 53248 on Python 3.14)
+while size:  # 0 means the platform default; else the smallest size the platform accepts is at least what was asked for (53248 on Python 3.14)
     try:
         threading.stack_size(size)
         break
@@ -430,23 +442,123 @@ def build():
 worker = threading.Thread(target=build)  # the loop runs on a thread whose stack the host made small
 worker.start()
 worker.join()
-print(out[0])
+print(out[0] if out else "thread died")  # a Python exception in the thread is not a crash: the process goes on
 """
 
+DEFAULT_STACK = 0  # "do not call threading.stack_size()"
+SMALL_STACKS = [65_536, 262_144, DEFAULT_STACK]
 
-@pytest.mark.parametrize("stack_size", [65_536, 262_144])
-@pytest.mark.parametrize("depth", [1_000, 100_000])
-def test_a_deep_file_does_not_crash_a_ledger_built_on_a_thread_with_a_small_stack(tmp_path: Path, stack_size: int, depth: int) -> None:
-    # The first decode used to run before the depth scan, on the caller's own thread: a segmentation fault (exit
-    # code -11) on Python 3.10 to 3.13, and again at every start because the file stayed where it was.
+
+def _build_a_deep_ledger_on_a_thread(tmp_path: Path, stack_size: int, depth: int) -> subprocess.CompletedProcess[str]:
+    """Build a ledger from a ``depth``-level file on a thread with ``stack_size`` bytes of stack (0 = the default)."""
     path = tmp_path / "ledger.json"
     path.write_text('{"fp": {"detail": ' + "[" * depth + "]" * depth + "}}", encoding="utf-8")
     script = tmp_path / "build_on_a_small_thread.py"
     script.write_text(textwrap.dedent(CALLER_THREAD_SCRIPT), encoding="utf-8")
     package_root = str(Path(ledger_module.__file__).resolve().parent.parent)
     env = {**os.environ, "PYTHONPATH": package_root, "PYTHONDONTWRITEBYTECODE": "1"}
-    proc = subprocess.run(
+    return subprocess.run(
         [sys.executable, str(script), str(path), str(stack_size)], capture_output=True, text=True, env=env, timeout=120
     )
+
+
+@pytest.mark.parametrize("stack_size", SMALL_STACKS)
+@pytest.mark.parametrize("depth", [1_000, 100_000])
+def test_a_deep_file_never_crashes_the_process_of_a_ledger_built_on_a_thread_with_a_small_stack(
+    tmp_path: Path, stack_size: int, depth: int
+) -> None:
+    # The first decode used to run before the depth scan, on the caller's own thread: a segmentation fault (exit
+    # code -11) on Python 3.10 to 3.13, and again at every start because the file stayed where it was. This is the
+    # promise for every stack size, including 64 KiB, which the README calls unsupported: no signal kills the process.
+    proc = _build_a_deep_ledger_on_a_thread(tmp_path, stack_size, depth)
+    assert proc.returncode >= 0, (proc.returncode, proc.stderr[-300:])  # a negative code is a signal (-11 is SIGSEGV)
+
+
+@pytest.mark.parametrize("stack_size", [262_144, DEFAULT_STACK])
+@pytest.mark.parametrize("depth", [1_000, 100_000])
+def test_a_deep_file_is_set_aside_on_a_thread_whose_stack_is_not_very_small(tmp_path: Path, stack_size: int, depth: int) -> None:
+    proc = _build_a_deep_ledger_on_a_thread(tmp_path, stack_size, depth)
     assert proc.returncode == 0, (proc.returncode, proc.stderr[-300:])
     assert proc.stdout.strip() == "0" and len(list(tmp_path.glob("ledger.json.corrupt-*"))) == 1
+
+
+@pytest.mark.parametrize("depth", [1_000, 100_000])
+def test_a_deep_file_on_a_very_small_thread_stack_is_set_aside_or_left_in_place(tmp_path: Path, depth: int) -> None:
+    # With 64 KiB, Python 3.14.11 has so little headroom that even the library's own ``except`` clause raises
+    # RecursionError: the thread ends with a Python exception and the file stays where it is. Older builds set it aside.
+    proc = _build_a_deep_ledger_on_a_thread(tmp_path, 65_536, depth)
+    assert proc.returncode == 0, (proc.returncode, proc.stderr[-300:])
+    set_aside = len(list(tmp_path.glob("ledger.json.corrupt-*")))
+    if proc.stdout.strip() == "0":
+        assert set_aside == 1
+    else:
+        assert proc.stdout.strip() == "thread died" and set_aside == 0 and (tmp_path / "ledger.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# The cycle log and the state file get the same depth scan before the decoder
+# ---------------------------------------------------------------------------
+
+LOG_AND_STATE_SCRIPT = """
+import json, sys, threading
+from datetime import datetime, timezone
+from remediation_ledger.cycle_log import read_cycles, read_state_checked, trim_cycles
+threading.stack_size(262144)
+what, path = sys.argv[1], sys.argv[2]
+out = []
+
+def work():
+    if what == "read_cycles":
+        out.append(len(read_cycles(path)))
+    elif what == "trim_cycles":
+        trim_cycles(path, datetime(2026, 6, 1, tzinfo=timezone.utc), max_rows=10, max_days=30)
+        out.append("trimmed")
+    else:
+        state, problem = read_state_checked(path)
+        out.append([state, problem])
+
+worker = threading.Thread(target=work)
+worker.start()
+worker.join()
+print(json.dumps(out))
+"""
+
+_DEEP = "[" * 100_000 + "]" * 100_000
+
+
+def _run_log_or_state_script(tmp_path: Path, what: str, path: Path) -> subprocess.CompletedProcess[str]:
+    script = tmp_path / "log_and_state_on_a_small_thread.py"
+    script.write_text(textwrap.dedent(LOG_AND_STATE_SCRIPT), encoding="utf-8")
+    package_root = str(Path(ledger_module.__file__).resolve().parent.parent)
+    env = {**os.environ, "PYTHONPATH": package_root, "PYTHONDONTWRITEBYTECODE": "1"}
+    return subprocess.run([sys.executable, str(script), what, str(path)], capture_output=True, text=True, env=env, timeout=120)
+
+
+def test_a_deep_cycle_log_line_is_skipped_on_a_thread_with_a_262144_byte_stack(tmp_path: Path) -> None:
+    log = tmp_path / "cycles.jsonl"
+    deep = '{"ts": "x", "deep": ' + _DEEP + "}\n"
+    log.write_text('{"ts": "2026-05-31T00:00:00+00:00"}\n' + deep + '{"ts": "2026-05-31T01:00:00+00:00"}\n', encoding="utf-8")
+    proc = _run_log_or_state_script(tmp_path, "read_cycles", log)
+    assert proc.returncode == 0, (proc.returncode, proc.stderr[-300:])
+    assert json.loads(proc.stdout) == [2]  # the two ordinary rows; the deep line is skipped
+
+
+def test_a_deep_cycle_log_line_is_kept_by_a_trim_on_a_thread_with_a_262144_byte_stack(tmp_path: Path) -> None:
+    log = tmp_path / "cycles.jsonl"
+    old, deep = '{"ts": "2026-01-01T00:00:00+00:00"}\n', '{"ts": "2026-01-01T00:00:00+00:00", "deep": ' + _DEEP + "}\n"
+    log.write_text(old + deep + '{"ts": "2026-05-31T00:00:00+00:00"}\n', encoding="utf-8")
+    proc = _run_log_or_state_script(tmp_path, "trim_cycles", log)
+    assert proc.returncode == 0, (proc.returncode, proc.stderr[-300:])
+    assert json.loads(proc.stdout) == ["trimmed"]
+    # the old ordinary row is trimmed; the line that cannot be read is kept, as every unreadable line is
+    assert log.read_text(encoding="utf-8") == deep + '{"ts": "2026-05-31T00:00:00+00:00"}\n'
+
+
+def test_a_deep_state_file_is_set_aside_on_a_thread_with_a_262144_byte_stack(tmp_path: Path) -> None:
+    state = tmp_path / "state.json"
+    state.write_text('{"a": ' + _DEEP + "}", encoding="utf-8")
+    proc = _run_log_or_state_script(tmp_path, "read_state_checked", state)
+    assert proc.returncode == 0, (proc.returncode, proc.stderr[-300:])
+    (result,) = json.loads(proc.stdout)
+    assert result == [{}, "state file corrupt (quarantined as .corrupt); previous state reset"]
+    assert not state.exists() and (tmp_path / "state.json.corrupt").exists()

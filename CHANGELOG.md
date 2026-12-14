@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.1.2
+
+A small fix release. The loop's behaviour and safety rules are unchanged.
+
+### Fixed
+
+- **The small-stack test now pins what the README promises.** GitHub Actions failed `tests` for 0.1.1 on Python 3.14
+  (the runner's build, 3.14.11): with a 64 KiB thread stack there is almost no headroom left, so building a ledger from
+  a deeply nested file raised a Python `RecursionError` in the thread (the process exits normally, with no crash) and the
+  file stayed where it was. The README already says that very small thread stacks are not supported; it promises only
+  that a damaged ledger cannot overflow the C stack and crash the process. The test now checks exactly that for every
+  stack size (the process is never killed by a signal), and checks that the file is set aside on a 256 KiB stack and on
+  the platform default. At 64 KiB it accepts either "set aside" or "a Python exception and the file left in place".
+  No library behaviour changed for the ledger.
+- **The cycle log and the state file get the same depth scan before the decoder runs.** `read_cycles`, `trim_cycles`
+  and `read_state_checked` used to call `json.loads` on a line or file of any depth, which could overflow the C stack of
+  a thread whose stack the program made small. A line or file nested more than 100 levels is now handled as one that
+  cannot be parsed: `read_cycles` skips the line, `trim_cycles` keeps it, and `read_state_checked` sets the state file
+  aside (`.corrupt`). Nothing the loop itself writes is that deep. `write_state` and `append_cycle` write whatever you
+  give them, so a state or a cycle-log row of your own that nests deeper than that is now set aside or skipped when it
+  is read back.
+- **A state file that is not valid UTF-8 is set aside instead of raising.** `read_state_checked` and `read_state` are
+  documented as never raising, but a state file with a stray non-UTF-8 byte raised `UnicodeDecodeError` (in 0.1.1
+  too) and, because the file stayed in place, again at every start. It is now handled like any other file that is
+  not JSON: moved to `.corrupt` (or reported as "left in place" with `quarantine=False`).
+
+### Tests
+
+- The depth scan of a string with 500,000 escapes stays under 1 MB of peak memory (`tracemalloc`), and the scan stops at
+  an escape the decoder refuses even when a closing quote follows it (both found by an independent review of 0.1.1).
+- A line of the cycle log (read and trimmed) and a state file nested 100,000 levels deep are handled in a child process
+  on a thread with a 262,144-byte stack, on every Python version, without a crash.
+- The limit itself is pinned without threads: a cycle-log line or state file of exactly 100 levels is read, trimmed by
+  age and accepted as any other, and one of 101 levels is skipped by `read_cycles`, kept by `trim_cycles` and set aside
+  by `read_state_checked`.
+- A non-UTF-8 state file (set aside, left in place, and through `read_state`), and a cycle-log row holding an encoded
+  lone surrogate (`ED A0 80`), which `trim_cycles` dates and trims as it did in 0.1.1.
+
 ## 0.1.1
 
 A fix release. Nothing here changes the safety rules (a fix is never started before its intent is saved, a failing
@@ -16,12 +54,11 @@ save starts and escalates nothing, attempt caps, escalation, back-off and the ma
   still treated as bad content. A file nested more than 100 levels (the deepest ledger this library writes is about 66)
   is never decoded at all: a linear scan (about 25 to 30 ms per MB for a ledger this library wrote, run before the first
   decode) finds it first and it is set aside as bad content, on whatever thread builds the ledger. A hostile or damaged
-  ledger file therefore cannot make the
-  decoder overflow its C stack and crash the process, even on a thread whose stack the program made small with
-  `threading.stack_size()`. One visible difference: a ledger with a part nested over 100 levels in a key this library
-  ignores used to load on every Python version (on 3.10 and 3.11 up to about the interpreter's recursion limit, on 3.12
-  and later to at least 5,000 levels); it is now set aside as bad content. Nothing this library writes is that deep.
-  This does not make very small thread stacks a supported place to run the loop: see "Limits" in the README.
+  ledger file therefore cannot make the decoder overflow its C stack and crash the process, even on a thread whose
+  stack the program made small with `threading.stack_size()`. One visible difference: a ledger with a part nested over
+  100 levels in a key this library ignores used to load on every Python version (on 3.10 and 3.11 up to about the
+  interpreter's recursion limit, on 3.12 and later to at least 5,000 levels); it is now set aside as bad content.
+  Nothing this library writes is that deep. This does not make very small thread stacks a supported place to run the loop: see "Limits" in the README.
 - **Merging many duplicate signals for one fingerprint no longer takes quadratic time.** With different detail keys,
   2,000 duplicates took about 5 seconds; the merge now takes time in proportion to the size of the details. The result
   is exactly what merging the signals one at a time gives, including when a size cap is reached (only the signal whose
